@@ -250,3 +250,4 @@ Original author Rayman Zhang. New features by Sami Farin.
 
 ## Screenshot
 ![Screenshot](screenshot.png)
+![Screenshot—English Wordnet](screenshot-oewn-2026.png)
