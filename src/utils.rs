@@ -123,6 +123,9 @@ const RESET_ALL: &str = "\x1b[0m";
 
 // Internal soft line-break marker: starts a new line only if not already at line start
 const SOFT_NL: &str = "\x1e";
+// Internal markers delimiting <h3>...</h3> so a leading duplicate headword can be stripped
+const H3_START: char = '\x1d';
+const H3_END: char = '\x1f';
 
 // Indentation for se4 (definition sense) and se8 (quotation) blocks
 const SE2_INDENT: &str = " ";
@@ -309,6 +312,110 @@ fn parse_color_to_rgb(color: &str) -> Option<(u8, u8, u8)> {
     Some(rgb)
 }
 
+/// Strips ANSI CSI sequences and collapses whitespace into single lowercased spaces for comparison.
+fn normalize_heading_text(s: &str) -> String {
+    let mut plain = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\x1b' && matches!(chars.get(i + 1), Some('[')) {
+            i += 2;
+            while let Some(&c) = chars.get(i) {
+                i += 1;
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch != H3_START && ch != H3_END {
+            plain.push(ch);
+        }
+        i += 1;
+    }
+    plain.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Removes a leading `<h3>...</h3>` line when its decoded visible text matches `entry_title`,
+/// and strips internal `H3_START` / `H3_END` markers from all remaining `<h3>` headings.
+fn strip_leading_duplicate_h3(s: &str, entry_title: Option<&str>) -> String {
+    let norm_title = entry_title.map_or_else(String::new, normalize_heading_text);
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut saw_visible_before = false;
+    let mut stripped_once = false;
+    let mut i = 0;
+
+    while let Some(&ch) = chars.get(i) {
+        if ch == H3_START {
+            let mut end_idx = None;
+            let mut j = i + 1;
+            while let Some(&cj) = chars.get(j) {
+                if cj == H3_END {
+                    end_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+
+            if let Some(end_pos) = end_idx {
+                let inner: String = chars
+                    .get(i + 1..end_pos)
+                    .map_or_else(String::new, |slice| slice.iter().collect());
+                let norm_inner = normalize_heading_text(&inner);
+                if !stripped_once
+                    && !saw_visible_before
+                    && !norm_title.is_empty()
+                    && norm_inner == norm_title
+                {
+                    stripped_once = true;
+                    i = end_pos + 1;
+                    while matches!(chars.get(i), Some('\n' | '\r' | ' ' | '\t')) {
+                        i += 1;
+                    }
+                    continue;
+                }
+
+                if !norm_inner.is_empty() {
+                    saw_visible_before = true;
+                }
+                out.push_str(&inner);
+                i = end_pos + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == H3_END {
+            i += 1;
+            continue;
+        }
+
+        if ch == '\x1b' && matches!(chars.get(i + 1), Some('[')) {
+            out.push(ch);
+            out.push('[');
+            i += 2;
+            while let Some(&c) = chars.get(i) {
+                out.push(c);
+                i += 1;
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if !ch.is_whitespace() {
+            saw_visible_before = true;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
 /// Extract a CSS property value from an inline style string.
 /// e.g. extract_style_property("font-size:90%;color:#111111;", "color") → Some("#111111")
 fn extract_style_property<'a>(style: &'a str, property: &str) -> Option<&'a str> {
@@ -371,9 +478,15 @@ struct ListState {
 /// Works with any dictionary format — handles both standard HTML tags and
 /// dictionary-specific custom tags (OED4, Webster, Collins, etc.) without configuration.
 pub fn render_html_to_terminal(html: &str) -> String {
-    // 1. Pre-sanitize: Remove literal terminal escapes, soft-newline sentinel, and invalid void closing tag `</img>`
+    render_html_with_title(html, None)
+}
+
+/// Renders MDX dictionary HTML to terminal, hiding a leading `<h3>` when it duplicates `entry_title`.
+pub fn render_html_with_title(html: &str, entry_title: Option<&str>) -> String {
+    // 1. Pre-sanitize: Remove literal terminal escapes, internal sentinels, and invalid void closing tag `</img>`
     // Keep valid closing tags (`</font>`, `</i>`, `</div>`) intact so end-tag handlers fire!
-    let safe_html = html.replace(['\x1b', '\u{9B}', '\x1e'], "").replace("</img>", "");
+    let safe_html =
+        html.replace(['\x1b', '\u{9B}', '\x1d', '\x1e', '\x1f'], "").replace("</img>", "");
 
     // Collect raw bytes in the rewriter sink so multi-byte UTF-8 sequences split across chunks aren't dropped
     let raw_bytes = RefCell::new(Vec::<u8>::with_capacity(safe_html.len()));
@@ -420,13 +533,26 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
-        // === Headers: h1, h2, h3 ===
-        element!("h1, h2, h3", {
+        // === Headers: h1, h2 ===
+        element!("h1, h2", {
             move |el| {
                 el.before(&format!("{SOFT_NL}{BOLD_ON}"), ContentType::Html);
                 push_end_tag_handler!(el, |end| {
                     end.before(BOLD_OFF, ContentType::Html);
                     end.before("\n", ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        // === Header: h3 (marked so a leading headword duplicate can be hidden) ===
+        element!("h3", {
+            move |el| {
+                el.before(&format!("{SOFT_NL}{H3_START}{BOLD_ON}"), ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(&format!("{BOLD_OFF}{H3_END}\n"), ContentType::Html);
                     end.remove();
                     Ok(())
                 });
@@ -1849,16 +1975,23 @@ pub fn render_html_to_terminal(html: &str) -> String {
                     j += 1;
                 }
 
-                // Peek past any zero-width ANSI SGR sequences after the spaces
+                // Peek past any zero-width ANSI SGR sequences or h3 markers after the spaces
                 let mut k = j;
-                while matches!(chars.get(k), Some('\x1b')) && matches!(chars.get(k + 1), Some('['))
-                {
-                    k += 2;
-                    while let Some(&c) = chars.get(k) {
+                loop {
+                    if matches!(chars.get(k), Some(&H3_START | &H3_END)) {
                         k += 1;
-                        if c.is_ascii_alphabetic() {
-                            break;
+                    } else if matches!(chars.get(k), Some('\x1b'))
+                        && matches!(chars.get(k + 1), Some('['))
+                    {
+                        k += 2;
+                        while let Some(&c) = chars.get(k) {
+                            k += 1;
+                            if c.is_ascii_alphabetic() {
+                                break;
+                            }
                         }
+                    } else {
+                        break;
                     }
                 }
 
@@ -1877,6 +2010,10 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 }
                 i = j;
             }
+            H3_START | H3_END => {
+                cleaned.push(ch);
+                i += 1;
+            }
             _ => {
                 at_doc_start = false;
                 newline_count = 0;
@@ -1886,6 +2023,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
         }
     }
 
-    let trimmed = cleaned.trim();
+    let deduped = strip_leading_duplicate_h3(&cleaned, entry_title);
+    let trimmed = deduped.trim();
     format!("{trimmed}{RESET_ALL}")
 }

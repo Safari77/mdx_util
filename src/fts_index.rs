@@ -110,7 +110,7 @@ pub fn search_mdx_fulltext(
             match mdx_reader.get_html(&key_index) {
                 Ok(html_content) => {
                     let preview_text = if render {
-                        let rendered = utils::render_html_to_terminal(&html_content);
+                        let rendered = utils::render_html_with_title(&html_content, Some(&key));
                         utils::truncate_ansi_safe(&rendered, 1_048_576)
                     } else {
                         utils::take_chars(&html_content, 1_048_576).to_string()
