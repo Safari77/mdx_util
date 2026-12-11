@@ -206,6 +206,19 @@ mdx_util list output.mdx "example" --preview
 mdx_util fts-search output.mdx "search term"
 ```
 
+### English Wordnet conversion
+```
+install -d 700 /tmp/oewn-2026 && cd /tmp/oewn-2026
+curl -fL -o english-wordnet-2026.xml.gz -- https://github.com/globalwordnet/english-wordnet/releases/download/2026-edition/english-wordnet-2026.xml.gz
+gunzip english-wordnet-2026.xml.gz
+mdx_util convert-db /path/to/mdx_util/oewn-config.json
+mdx_util test --count 100 oewn-2026.mdx
+mdx_util list --preview oewn-2026.mdx "'hood"
+mdx_util list --preview oewn-2026.mdx "serendipity"
+mdx_util create-index oewn-2026.mdx
+mdx_util fts-search oewn-2026.mdx "sloping land"
+```
+
 ### Dictionary with Resources
 ```bash
 # 1. Create resource package

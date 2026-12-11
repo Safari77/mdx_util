@@ -1,0 +1,12 @@
+{
+  "input_path": "/tmp/oewn-2026/english-wordnet-2026.xml",
+  "output_file": "/tmp/oewn-2026/oewn-2026.mdx",
+  "register_by_email": false,
+  "password": "",
+  "data_source_format": "GwaXml",
+  "content_type": "Html",
+  "default_sorting_locale": "en",
+  "preferred_content_block_size": 65536,
+  "preferred_key_block_size": 16384
+}
+
