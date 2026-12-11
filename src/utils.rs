@@ -121,6 +121,9 @@ const DIM_OFF: &str = "\x1b[22m";
 const COLOR_RESET: &str = "\x1b[39m";
 const RESET_ALL: &str = "\x1b[0m";
 
+// Internal soft line-break marker: starts a new line only if not already at line start
+const SOFT_NL: &str = "\x1e";
+
 // Indentation for se4 (definition sense) and se8 (quotation) blocks
 const SE2_INDENT: &str = " ";
 const SE4_INDENT: &str = "  ";
@@ -321,20 +324,64 @@ fn extract_style_property<'a>(style: &'a str, property: &str) -> Option<&'a str>
     None
 }
 
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL/href segment (e.g. `peace%20of%20mind` -> `peace of mind`)
+/// and strip C0/C1 control characters so href targets cannot inject terminal escapes.
+fn clean_entry_target(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let Some(&h) = bytes.get(i + 1)
+            && let Some(&l) = bytes.get(i + 2)
+            && let (Some(hi), Some(lo)) = (hex_val(h), hex_val(l))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out)
+        .chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            !(cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp))
+        })
+        .collect()
+}
+
+struct ListState {
+    next_num: Option<usize>,
+    item_indent: usize,
+}
+
 /// Renders MDX dictionary HTML to terminal with ANSI colors, bold, italic.
 ///
 /// Works with any dictionary format — handles both standard HTML tags and
 /// dictionary-specific custom tags (OED4, Webster, Collins, etc.) without configuration.
 pub fn render_html_to_terminal(html: &str) -> String {
-    // 1. Pre-sanitize: Remove literal terminal escapes and invalid void closing tag `</img>`
+    // 1. Pre-sanitize: Remove literal terminal escapes, soft-newline sentinel, and invalid void closing tag `</img>`
     // Keep valid closing tags (`</font>`, `</i>`, `</div>`) intact so end-tag handlers fire!
-    let safe_html = html.replace(['\x1b', '\u{9B}'], "").replace("</img>", "");
+    let safe_html = html.replace(['\x1b', '\u{9B}', '\x1e'], "").replace("</img>", "");
 
     // Collect raw bytes in the rewriter sink so multi-byte UTF-8 sequences split across chunks aren't dropped
     let raw_bytes = RefCell::new(Vec::<u8>::with_capacity(safe_html.len()));
     let indent_level: RefCell<u8> = RefCell::new(0);
     let sensecat_depth = std::rc::Rc::new(std::cell::RefCell::new(0));
-    let list_counters = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let list_stack = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ListState>::new()));
+    let orphan_li_indent = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+    let active_links = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, String)>::new()));
 
     fn indent_str(level: u8) -> &'static str {
         match level {
@@ -354,12 +401,45 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
+        // === Document wrapper tags ===
+        element!("html, head, body", {
+            move |el| {
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("title", {
+            move |el| {
+                el.remove();
+                Ok(())
+            }
+        }),
+        text!("title", {
+            move |t| {
+                t.remove();
+                Ok(())
+            }
+        }),
         // === Headers: h1, h2, h3 ===
         element!("h1, h2, h3", {
             move |el| {
-                el.before(BOLD_ON, ContentType::Html);
+                el.before(&format!("{SOFT_NL}{BOLD_ON}"), ContentType::Html);
                 push_end_tag_handler!(el, |end| {
                     end.before(BOLD_OFF, ContentType::Html);
+                    end.before("\n", ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        // === Subheaders: h4, h5, h6 (part-of-speech / section headings) ===
+        element!("h4, h5, h6", {
+            move |el| {
+                el.before(&format!("{SOFT_NL}{BOLD_ON}{ORANGE}"), ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(&format!("{COLOR_RESET}{BOLD_OFF}"), ContentType::Html);
                     end.before("\n", ContentType::Text);
                     end.remove();
                     Ok(())
@@ -387,6 +467,18 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 el.before(&format!("{BOLD_ON}{WHITE}"), ContentType::Html);
                 push_end_tag_handler!(el, |end| {
                     end.before(&format!("{COLOR_RESET}{BOLD_OFF}"), ContentType::Html);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!(".pron", {
+            move |el| {
+                el.before(GREEN, ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(COLOR_RESET, ContentType::Html);
                     end.remove();
                     Ok(())
                 });
@@ -802,6 +894,12 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
+        element!("wbr", {
+            move |el| {
+                el.remove();
+                Ok(())
+            }
+        }),
         // === <hr> → horizontal rule ===
         element!("hr", {
             move |el| {
@@ -1086,20 +1184,41 @@ pub fn render_html_to_terminal(html: &str) -> String {
         }),
         // === <a> links ===
         element!("a", {
+            let links = std::rc::Rc::clone(&active_links);
             move |el| {
                 let href = el.get_attribute("href").unwrap_or_default();
                 if let Some(stripped) = href.strip_prefix("entry://") {
-                    let target = stripped.to_string();
+                    let target = clean_entry_target(stripped);
                     el.before(&format!("{CYAN}{UNDERLINE_ON}"), ContentType::Html);
-                    // Only show [→target] for actual dictionary entry links,
-                    // not for meta/guide links (which contain '#' fragments)
-                    let show_target = !target.contains('#');
+                    links.borrow_mut().push((target, String::new()));
+
+                    let links_end = std::rc::Rc::clone(&links);
                     push_end_tag_handler!(el, move |end| {
-                        if show_target {
-                            end.before(
-                                &format!("{UNDERLINE_OFF}{DIM} [→{target}]{DIM_OFF}{COLOR_RESET}"),
-                                ContentType::Html,
-                            );
+                        let popped = links_end.borrow_mut().pop();
+                        if let Some((target, raw_text)) = popped {
+                            let decoded_text = html_escape::decode_html_entities(&raw_text);
+                            let norm_text =
+                                decoded_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let norm_target =
+                                target.split_whitespace().collect::<Vec<_>>().join(" ");
+                            // Only show [→target] for actual dictionary entry links when the target
+                            // differs from the visible link text, and not for meta/guide '#' links.
+                            let show_target = !target.contains('#')
+                                && !norm_target.is_empty()
+                                && !norm_text.eq_ignore_ascii_case(&norm_target);
+                            if show_target {
+                                end.before(
+                                    &format!(
+                                        "{UNDERLINE_OFF}{DIM} [→{target}]{DIM_OFF}{COLOR_RESET}"
+                                    ),
+                                    ContentType::Html,
+                                );
+                            } else {
+                                end.before(
+                                    &format!("{UNDERLINE_OFF}{COLOR_RESET}"),
+                                    ContentType::Html,
+                                );
+                            }
                         } else {
                             end.before(&format!("{UNDERLINE_OFF}{COLOR_RESET}"), ContentType::Html);
                         }
@@ -1118,6 +1237,15 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
+        text!("a, a *", {
+            let links = std::rc::Rc::clone(&active_links);
+            move |t| {
+                if let Some((_, buf)) = links.borrow_mut().last_mut() {
+                    buf.push_str(t.as_str());
+                }
+                Ok(())
+            }
+        }),
         // === Standard HTML formatting ===
         element!("b, strong", {
             move |el| {
@@ -1131,7 +1259,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
-        element!("i, em", {
+        element!("i, em, dfn, cite", {
             move |el| {
                 el.before(ITALIC_ON, ContentType::Html);
                 push_end_tag_handler!(el, |end| {
@@ -1143,7 +1271,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
-        element!("u", {
+        element!("u, ins", {
             move |el| {
                 el.before(UNDERLINE_ON, ContentType::Html);
                 push_end_tag_handler!(el, |end| {
@@ -1155,32 +1283,11 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
-        element!("br", {
+        element!("s, strike, del", {
             move |el| {
-                el.replace("\n", ContentType::Text);
-                Ok(())
-            }
-        }),
-        // === Paragraphs & Block Elements (excluding `tr` inside removed tables) ===
-        element!("p, div, section", {
-            let indent = &indent_level;
-            move |el| {
-                // Skip adding block newlines for Longman inline-wrapper divs
-                if let Some(class) = el.get_attribute("class")
-                    && (class.contains("lemma")
-                        || class.contains("etymology")
-                        || class.contains("verbtable")
-                        || class.contains("at-link")
-                        || class.contains("content"))
-                {
-                    el.remove_and_keep_content();
-                    return Ok(());
-                }
-
-                let indent2 = indent.clone();
-                push_end_tag_handler!(el, move |end| {
-                    let level = *indent2.borrow();
-                    end.before(&format!("\n{}", indent_str(level)), ContentType::Text);
+                el.before(DIM, ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(DIM_OFF, ContentType::Html);
                     end.remove();
                     Ok(())
                 });
@@ -1188,6 +1295,145 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 Ok(())
             }
         }),
+        element!("code, kbd, samp, tt", {
+            move |el| {
+                el.before(CYAN, ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(COLOR_RESET, ContentType::Html);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("mark", {
+            move |el| {
+                el.before(&format!("{BOLD_ON}{YELLOW}"), ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(&format!("{COLOR_RESET}{BOLD_OFF}"), ContentType::Html);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("pre", {
+            move |el| {
+                el.before(SOFT_NL, ContentType::Text);
+                push_end_tag_handler!(el, |end| {
+                    end.before("\n", ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("dl", {
+            move |el| {
+                el.before(SOFT_NL, ContentType::Text);
+                push_end_tag_handler!(el, |end| {
+                    end.before("\n", ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("dt, summary", {
+            move |el| {
+                el.before(&format!("{SOFT_NL}{BOLD_ON}"), ContentType::Html);
+                push_end_tag_handler!(el, |end| {
+                    end.before(&format!("{BOLD_OFF}\n"), ContentType::Html);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("dd", {
+            move |el| {
+                el.before(&format!("{SOFT_NL}  "), ContentType::Text);
+                push_end_tag_handler!(el, |end| {
+                    end.before(SOFT_NL, ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("abbr, acronym, bdi, bdo, ruby, rb, rt, rp, data, time", {
+            move |el| {
+                el.remove_and_keep_content();
+                Ok(())
+            }
+        }),
+        element!("br", {
+            let stack = std::rc::Rc::clone(&list_stack);
+            let orphan_indent = std::rc::Rc::clone(&orphan_li_indent);
+            let indent = &indent_level;
+            move |el| {
+                let li_pad = stack
+                    .borrow()
+                    .last()
+                    .map_or_else(|| *orphan_indent.borrow(), |s| s.item_indent);
+                if li_pad > 0 {
+                    el.replace(&format!("\n{}", " ".repeat(li_pad)), ContentType::Text);
+                } else {
+                    let level = *indent.borrow();
+                    el.replace(&format!("\n{}", indent_str(level)), ContentType::Text);
+                }
+                Ok(())
+            }
+        }),
+        // === Paragraphs & Block Elements (excluding `tr` inside removed tables) ===
+        element!(
+            "p, div, section, article, header, footer, main, aside, nav, figure, figcaption, details, hgroup, address",
+            {
+                let indent = &indent_level;
+                move |el| {
+                    // Skip adding block newlines for Longman inline-wrapper divs
+                    if let Some(class) = el.get_attribute("class")
+                        && (class.contains("lemma")
+                            || class.contains("etymology")
+                            || class.contains("verbtable")
+                            || class.contains("at-link")
+                            || class.contains("content"))
+                    {
+                        el.remove_and_keep_content();
+                        return Ok(());
+                    }
+
+                    if el
+                        .get_attribute("style")
+                        .and_then(|s| {
+                            extract_style_property(&s, "display").map(str::to_ascii_lowercase)
+                        })
+                        .is_some_and(|d| d.starts_with("inline"))
+                    {
+                        el.remove_and_keep_content();
+                        return Ok(());
+                    }
+
+                    el.before(SOFT_NL, ContentType::Text);
+
+                    let indent2 = indent.clone();
+                    push_end_tag_handler!(el, move |end| {
+                        let level = *indent2.borrow();
+                        end.before(&format!("\n{}", indent_str(level)), ContentType::Text);
+                        end.remove();
+                        Ok(())
+                    });
+                    el.remove_and_keep_content();
+                    Ok(())
+                }
+            }
+        ),
         // === Blockquote: block-level quote, rendered in light blue ===
         element!("blockquote", {
             let indent = &indent_level;
@@ -1210,16 +1456,25 @@ pub fn render_html_to_terminal(html: &str) -> String {
         }),
         // === Ordered Lists: <ol> ===
         element!("ol", {
-            let counters = std::rc::Rc::clone(&list_counters);
+            let stack = std::rc::Rc::clone(&list_stack);
             move |el| {
-                counters.borrow_mut().push(1);
-                el.before("\n", ContentType::Text);
+                let start = el
+                    .get_attribute("start")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
+                stack.borrow_mut().push(ListState { next_num: Some(start), item_indent: 0 });
+                el.before(SOFT_NL, ContentType::Text);
 
-                let counters_end = std::rc::Rc::clone(&counters);
+                let stack_end = std::rc::Rc::clone(&stack);
                 push_end_tag_handler!(el, move |end| {
-                    counters_end.borrow_mut().pop();
-                    // Add a newline when the list closes to separate following content
-                    end.before("\n", ContentType::Text);
+                    let mut b_stack = stack_end.borrow_mut();
+                    b_stack.pop();
+                    // Add a newline when a top-level list closes to separate following sections
+                    if b_stack.is_empty() {
+                        end.before("\n", ContentType::Text);
+                    } else {
+                        end.before(SOFT_NL, ContentType::Text);
+                    }
                     end.remove();
                     Ok(())
                 });
@@ -1229,11 +1484,21 @@ pub fn render_html_to_terminal(html: &str) -> String {
         }),
         // === Unordered Lists: <ul> ===
         element!("ul", {
+            let stack = std::rc::Rc::clone(&list_stack);
             move |el| {
-                el.before("\n", ContentType::Text);
-                push_end_tag_handler!(el, |end| {
-                    // Add a newline when the list closes
-                    end.before("\n", ContentType::Text);
+                stack.borrow_mut().push(ListState { next_num: None, item_indent: 0 });
+                el.before(SOFT_NL, ContentType::Text);
+
+                let stack_end = std::rc::Rc::clone(&stack);
+                push_end_tag_handler!(el, move |end| {
+                    let mut b_stack = stack_end.borrow_mut();
+                    b_stack.pop();
+                    // Add a newline when a top-level list closes
+                    if b_stack.is_empty() {
+                        end.before("\n", ContentType::Text);
+                    } else {
+                        end.before(SOFT_NL, ContentType::Text);
+                    }
                     end.remove();
                     Ok(())
                 });
@@ -1243,20 +1508,45 @@ pub fn render_html_to_terminal(html: &str) -> String {
         }),
         // === List Items: <li> ===
         element!("li", {
-            let counters = std::rc::Rc::clone(&list_counters);
+            let stack = std::rc::Rc::clone(&list_stack);
+            let orphan_indent = std::rc::Rc::clone(&orphan_li_indent);
             move |el| {
-                let mut b_counters = counters.borrow_mut();
+                let mut b_stack = stack.borrow_mut();
+                let depth = b_stack.len();
                 // If we are inside an <ol>, get the number and increment it.
                 // If we are inside a <ul> (or missing <ol>), fallback to a bullet point.
-                let prefix = if let Some(last) = b_counters.last_mut() {
-                    let n = *last;
-                    *last += 1;
-                    format!("\n{n} ")
+                let prefix = if let Some(state) = b_stack.last_mut() {
+                    let indent = "  ".repeat(depth);
+                    if let Some(ref mut n) = state.next_num {
+                        let cur = *n;
+                        *n += 1;
+                        let digits = cur.to_string().len();
+                        state.item_indent = indent.len() + digits + 2;
+                        format!("{SOFT_NL}{indent}{BOLD_ON}{YELLOW}{cur}.{COLOR_RESET}{BOLD_OFF} ")
+                    } else {
+                        state.item_indent = indent.len() + 2;
+                        format!("{SOFT_NL}{indent}{DIM}•{DIM_OFF} ")
+                    }
                 } else {
-                    "\n• ".to_string()
+                    *orphan_indent.borrow_mut() = 2;
+                    format!("{SOFT_NL}{DIM}•{DIM_OFF} ")
                 };
+                drop(b_stack);
 
-                el.before(&prefix, ContentType::Text);
+                el.before(&prefix, ContentType::Html);
+
+                let stack_end = std::rc::Rc::clone(&stack);
+                let orphan_end = std::rc::Rc::clone(&orphan_indent);
+                push_end_tag_handler!(el, move |end| {
+                    if let Some(state) = stack_end.borrow_mut().last_mut() {
+                        state.item_indent = 0;
+                    } else {
+                        *orphan_end.borrow_mut() = 0;
+                    }
+                    end.before(SOFT_NL, ContentType::Text);
+                    end.remove();
+                    Ok(())
+                });
                 el.remove_and_keep_content();
                 Ok(())
             }
@@ -1426,18 +1716,42 @@ pub fn render_html_to_terminal(html: &str) -> String {
     // Post-process:
     // 1. Decode HTML entities safely (up to 40 chars lookahead for long HTML5 named entities)
     // 2. Strip OED source formatting: \n followed by \t (inter-tag whitespace)
-    // 3. Condense 3+ consecutive newlines into 2 in O(N) linear time.
+    // 3. Resolve soft line breaks (\x1e) and condense 3+ consecutive newlines into 2 in O(N) linear time,
+    //    treating handler-emitted ANSI SGR sequences as zero-width.
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
 
     let mut cleaned = String::with_capacity(raw.len());
     let mut newline_count = 0u32;
+    let mut at_doc_start = true;
     let mut i = 0;
     while i < len {
         let Some(&ch) = chars.get(i) else {
             break;
         };
         match ch {
+            '\x1b' => {
+                cleaned.push(ch);
+                i += 1;
+                if matches!(chars.get(i), Some('[')) {
+                    cleaned.push('[');
+                    i += 1;
+                    while let Some(&c) = chars.get(i) {
+                        cleaned.push(c);
+                        i += 1;
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\x1e' => {
+                if !at_doc_start && newline_count == 0 {
+                    cleaned.push('\n');
+                    newline_count = 1;
+                }
+                i += 1;
+            }
             '&' => {
                 let mut j = i + 1;
                 let mut found_semi = false;
@@ -1481,9 +1795,11 @@ pub fn render_html_to_terminal(html: &str) -> String {
                             continue;
                         }
                         if dc == '\n' {
-                            newline_count += 1;
-                            if newline_count <= 2 {
-                                cleaned.push('\n');
+                            if !at_doc_start {
+                                newline_count += 1;
+                                if newline_count <= 2 {
+                                    cleaned.push('\n');
+                                }
                             }
                             continue;
                         }
@@ -1491,6 +1807,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
                         if dc == '\u{A0}' {
                             dc = ' ';
                         }
+                        at_doc_start = false;
                         cleaned.push(dc);
                         newline_count = 0;
                     }
@@ -1498,6 +1815,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
                     continue;
                 }
                 // False alarm, just push the '&'
+                at_doc_start = false;
                 cleaned.push(ch);
                 newline_count = 0;
                 i += 1;
@@ -1514,6 +1832,8 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 if j > i + 1 {
                     // \n followed by tabs → OED source formatting, skip entirely
                     i = j;
+                } else if at_doc_start {
+                    i += 1;
                 } else {
                     newline_count += 1;
                     if newline_count <= 2 {
@@ -1529,14 +1849,28 @@ pub fn render_html_to_terminal(html: &str) -> String {
                     j += 1;
                 }
 
+                // Peek past any zero-width ANSI SGR sequences after the spaces
+                let mut k = j;
+                while matches!(chars.get(k), Some('\x1b')) && matches!(chars.get(k + 1), Some('['))
+                {
+                    k += 2;
+                    while let Some(&c) = chars.get(k) {
+                        k += 1;
+                        if c.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+
                 // If the spaces lead straight into a newline (or end of file),
                 // skip them so they don't reset our newline_count condenser!
-                if matches!(chars.get(j), None | Some('\n' | '\r')) {
+                if matches!(chars.get(k), None | Some('\n' | '\r' | '\x1e')) {
                     i = j;
                     continue;
                 }
 
                 // Otherwise, emit the entire run of spaces/tabs in one pass (O(N) total time)
+                at_doc_start = false;
                 newline_count = 0;
                 if let Some(space_slice) = chars.get(i..j) {
                     cleaned.extend(space_slice.iter().copied());
@@ -1544,6 +1878,7 @@ pub fn render_html_to_terminal(html: &str) -> String {
                 i = j;
             }
             _ => {
+                at_doc_start = false;
                 newline_count = 0;
                 cleaned.push(ch);
                 i += 1;
